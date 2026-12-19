@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            bin: opendeck-streamdock293.exe
+            out: opendeck-streamdock293-win.exe
+          - os: ubuntu-latest
+            bin: opendeck-streamdock293
+            out: opendeck-streamdock293-linux
+          - os: macos-latest
+            bin: opendeck-streamdock293
+            out: opendeck-streamdock293-mac
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      - name: Build release
+        run: cargo build --release
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.out }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.out }}
+          path: dist/${{ matrix.out }}
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble .sdPlugin bundle
+        run: |
+          BUNDLE="io.github.metal-huang.streamdock293.sdPlugin"
+          mkdir -p "$BUNDLE"
+          cp manifest.json "$BUNDLE/"
+          cp -r assets "$BUNDLE/"
+          cp artifacts/* "$BUNDLE/"
+          chmod +x "$BUNDLE/opendeck-streamdock293-linux" "$BUNDLE/opendeck-streamdock293-mac"
+          zip -r "${BUNDLE}.zip" "$BUNDLE"
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: io.github.metal-huang.streamdock293.sdPlugin.zip

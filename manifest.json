@@ -1,0 +1,19 @@
+{
+  "Name": "Mirabox StreamDock 293 / 293V2",
+  "Description": "Native 5x3 OpenDeck device plugin for Mirabox StreamDock 293 / 293V2 (0x5500:0x1001)",
+  "Author": "Metal Heart",
+  "Version": "0.1.0",
+  "PluginUUID": "io.github.metal-huang.streamdock293",
+  "CodePathWin": "opendeck-streamdock293-win.exe",
+  "CodePathLin": "opendeck-streamdock293-linux",
+  "CodePathMac": "opendeck-streamdock293-mac",
+  "Icon": "assets/icon",
+  "Category": "Hardware",
+  "OS": [
+    { "Platform": "windows", "MinimumVersion": "10" },
+    { "Platform": "linux" },
+    { "Platform": "mac", "MinimumVersion": "11.3" }
+  ],
+  "Actions": [],
+  "DeviceNamespace": "m2"
+}

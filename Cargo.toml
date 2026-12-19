@@ -1,0 +1,21 @@
+[package]
+name = "opendeck-streamdock293"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+data-url = "0.3.2"
+futures-lite = "2.7.0"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
+log = "0.4.35"
+mirajazz = { git = "https://github.com/metal-huang/mirajazz.git", branch = "feat/streamdock-293v2" }
+openaction = "2.8.0"
+simplelog = "0.12.2"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
