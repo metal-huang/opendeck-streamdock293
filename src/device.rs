@@ -12,8 +12,12 @@ use crate::{
     mappings::{COL_COUNT, CandidateDevice, ENCODER_COUNT, KEY_COUNT, Kind, ROW_COUNT},
 };
 
-pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
-    log::info!("Running device task for {:?}", candidate);
+pub async fn device_task(candidate: CandidateDevice, generation: u64, token: CancellationToken) {
+    log::info!(
+        "Running device task (gen={}) for {:?}",
+        generation,
+        candidate
+    );
     reset_held_state();
 
     let device = async || -> Result<Device, MirajazzError> {
@@ -37,27 +41,37 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     let device = match device {
         Ok(device) => Arc::new(device),
         Err(err) => {
-            handle_error(&candidate.id, err).await;
-            log::error!("Device init failed for {:?}", candidate);
+            handle_error(&candidate.id, generation, err).await;
+            log::error!(
+                "Device init failed (gen={}) for {:?}",
+                generation,
+                candidate
+            );
             return;
         }
     };
+
+    if token.is_cancelled() {
+        device.shutdown().await.ok();
+        return;
+    }
 
     let flush_notify = Arc::new(Notify::new());
     FLUSH_NOTIFY
         .write()
         .await
-        .insert(candidate.id.clone(), flush_notify.clone());
+        .insert(candidate.id.clone(), (generation, flush_notify.clone()));
     DEVICES
         .write()
         .await
-        .insert(candidate.id.clone(), device.clone());
+        .insert(candidate.id.clone(), (generation, device.clone()));
 
     log::info!(
-        "Registering device {} ({}x{})",
+        "Registering device {} ({}x{}, gen={})",
         candidate.id,
         COL_COUNT,
-        ROW_COUNT
+        ROW_COUNT,
+        generation
     );
     if let Err(err) = device_plugin::register_device(
         candidate.id.clone(),
@@ -70,47 +84,97 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     .await
     {
         log::error!("Failed to register device {}: {}", candidate.id, err);
-        FLUSH_NOTIFY.write().await.remove(&candidate.id);
-        DEVICES.write().await.remove(&candidate.id);
+        cleanup_generation(&candidate.id, generation).await;
+        device.shutdown().await.ok();
         return;
     }
 
     tokio::select! {
-        _ = device_events_task(&candidate) => {},
-        _ = device_flush_task(&candidate.id, flush_notify, token.clone()) => {},
-        _ = device_keepalive_task(&candidate.id, token.clone()) => {},
+        _ = device_events_task(&candidate, generation, device.clone()) => {},
+        _ = device_flush_task(&candidate.id, generation, device.clone(), flush_notify, token.clone()) => {},
+        _ = device_keepalive_task(&candidate.id, generation, device.clone(), token.clone()) => {},
         _ = token.cancelled() => {}
     };
 
-    FLUSH_NOTIFY.write().await.remove(&candidate.id);
-    log::info!("Shutting down device {:?}", candidate);
-
-    if let Some(device) = DEVICES.read().await.get(&candidate.id).cloned() {
-        device.shutdown().await.ok();
-    }
-
-    log::info!("Device task finished for {:?}", candidate);
+    cleanup_generation(&candidate.id, generation).await;
+    log::info!("Shutting down device (gen={}) {:?}", generation, candidate);
+    device.shutdown().await.ok();
+    log::info!(
+        "Device task finished (gen={}) for {:?}",
+        generation,
+        candidate
+    );
 }
 
-pub async fn handle_error(id: &str, err: MirajazzError) -> bool {
-    log::error!("Device {} error: {}", id, err);
+async fn cleanup_generation(id: &str, generation: u64) {
+    {
+        let mut flush = FLUSH_NOTIFY.write().await;
+        if flush.get(id).is_some_and(|(g, _)| *g == generation) {
+            flush.remove(id);
+        }
+    }
+    {
+        let mut devices = DEVICES.write().await;
+        if devices.get(id).is_some_and(|(g, _)| *g == generation) {
+            devices.remove(id);
+        }
+    }
+    {
+        let mut tokens = TOKENS.write().await;
+        if tokens.get(id).is_some_and(|(g, _)| *g == generation) {
+            tokens.remove(id);
+        }
+    }
+}
+
+pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool {
+    log::error!("Device {} (gen={}) error: {}", id, generation, err);
 
     if matches!(err, MirajazzError::ImageError(_) | MirajazzError::BadData) {
         return true;
     }
 
-    log::info!("Deregistering device {}", id);
+    let is_current = {
+        let devices = DEVICES.read().await;
+        let tokens = TOKENS.read().await;
+        devices.get(id).is_some_and(|(g, _)| *g == generation)
+            || tokens.get(id).is_some_and(|(g, _)| *g == generation)
+    };
+
+    if !is_current {
+        log::info!(
+            "Ignoring stale error for {} (gen={} already superseded)",
+            id,
+            generation
+        );
+        return false;
+    }
+
+    log::info!("Deregistering device {} (gen={})", id, generation);
     let _ = device_plugin::unregister_device(id.to_owned()).await;
 
-    if let Some(token) = TOKENS.read().await.get(id) {
+    let cancel_token = {
+        let tokens = TOKENS.read().await;
+        tokens
+            .get(id)
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, t)| t.clone())
+    };
+    if let Some(token) = cancel_token {
         token.cancel();
     }
 
-    DEVICES.write().await.remove(id);
+    cleanup_generation(id, generation).await;
     false
 }
 
-async fn device_flush_task(id: &str, notify: Arc<Notify>, token: CancellationToken) {
+async fn device_flush_task(
+    id: &str,
+    generation: u64,
+    device: Arc<Device>,
+    notify: Arc<Notify>,
+    token: CancellationToken,
+) {
     loop {
         tokio::select! {
             _ = notify.notified() => {}
@@ -125,21 +189,20 @@ async fn device_flush_task(id: &str, notify: Arc<Notify>, token: CancellationTok
             }
         }
 
-        let device = DEVICES.read().await.get(id).cloned();
-        let flush_result = if let Some(device) = device {
-            log::info!("Flushing pending images to {}", id);
-            device.flush().await
-        } else {
-            Ok(())
-        };
-        if let Err(err) = flush_result {
-            handle_error(id, err).await;
+        log::info!("Flushing pending images to {} (gen={})", id, generation);
+        if let Err(err) = device.flush().await {
+            handle_error(id, generation, err).await;
             break;
         }
     }
 }
 
-async fn device_keepalive_task(id: &str, token: CancellationToken) {
+async fn device_keepalive_task(
+    id: &str,
+    generation: u64,
+    device: Arc<Device>,
+    token: CancellationToken,
+) {
     let mut interval = tokio::time::interval(Duration::from_secs(8));
     interval.tick().await;
     loop {
@@ -147,36 +210,31 @@ async fn device_keepalive_task(id: &str, token: CancellationToken) {
             _ = interval.tick() => {}
             _ = token.cancelled() => break,
         }
-        let device = DEVICES.read().await.get(id).cloned();
-        let res = if let Some(device) = device {
-            device.keep_alive().await
-        } else {
-            Ok(())
-        };
-        if let Err(err) = res {
-            log::warn!("Keepalive failed for {}: {}", id, err);
-            handle_error(id, err).await;
+        if let Err(err) = device.keep_alive().await {
+            log::warn!("Keepalive failed for {} (gen={}): {}", id, generation, err);
+            handle_error(id, generation, err).await;
             break;
         }
     }
 }
 
-async fn device_events_task(candidate: &CandidateDevice) -> Result<(), MirajazzError> {
-    let reader = {
-        let guard = DEVICES.read().await;
-        match guard.get(&candidate.id) {
-            Some(device) => device.get_reader(crate::inputs::process_input),
-            None => return Ok(()),
-        }
-    };
-
-    log::info!("Input reader ready for {}", candidate.id);
+async fn device_events_task(
+    candidate: &CandidateDevice,
+    generation: u64,
+    device: Arc<Device>,
+) -> Result<(), MirajazzError> {
+    let reader = device.get_reader(crate::inputs::process_input);
+    log::info!(
+        "Input reader ready for {} (gen={})",
+        candidate.id,
+        generation
+    );
 
     loop {
         let updates = match reader.read(None).await {
             Ok(updates) => updates,
             Err(e) => {
-                if !handle_error(&candidate.id, e).await {
+                if !handle_error(&candidate.id, generation, e).await {
                     break;
                 }
                 continue;
@@ -205,6 +263,7 @@ async fn device_events_task(candidate: &CandidateDevice) -> Result<(), MirajazzE
 pub async fn handle_set_image(
     device: &Device,
     id: &str,
+    generation: u64,
     evt: SetImageEvent,
 ) -> Result<(), MirajazzError> {
     match (evt.position, evt.image) {
@@ -232,7 +291,14 @@ pub async fn handle_set_image(
                 .set_button_image(wire, kind.image_format(), image)
                 .await?;
 
-            if let Some(notify) = FLUSH_NOTIFY.read().await.get(id) {
+            let notify = {
+                let guard = FLUSH_NOTIFY.read().await;
+                guard
+                    .get(id)
+                    .filter(|(g, _)| *g == generation)
+                    .map(|(_, n)| n.clone())
+            };
+            if let Some(notify) = notify {
                 notify.notify_one();
             }
         }
@@ -241,7 +307,14 @@ pub async fn handle_set_image(
             log::info!("clearKey pos={} wire_id={}", position, wire + 1);
             device.clear_button_image(wire).await?;
 
-            if let Some(notify) = FLUSH_NOTIFY.read().await.get(id) {
+            let notify = {
+                let guard = FLUSH_NOTIFY.read().await;
+                guard
+                    .get(id)
+                    .filter(|(g, _)| *g == generation)
+                    .map(|(_, n)| n.clone())
+            };
+            if let Some(notify) = notify {
                 notify.notify_one();
             }
         }

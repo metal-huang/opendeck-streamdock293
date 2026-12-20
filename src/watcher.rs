@@ -8,9 +8,10 @@ use openaction::device_plugin;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DEVICES, TOKENS, TRACKER,
+    DEVICES, FLUSH_NOTIFY, TOKENS, TRACKER,
     device::device_task,
     mappings::{CandidateDevice, DEVICE_NAMESPACE, Kind, QUERIES},
+    next_generation,
 };
 
 fn get_device_id(dev: &HidDeviceInfo) -> Option<String> {
@@ -29,19 +30,33 @@ fn device_info_to_candidate(dev: HidDeviceInfo) -> Option<CandidateDevice> {
     Some(CandidateDevice { id, dev, kind })
 }
 
-pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError> {
+async fn spawn_device(candidate: CandidateDevice) {
     let tracker = TRACKER.lock().await.clone();
+    let generation = next_generation();
+    let dev_token = CancellationToken::new();
 
+    if let Some((old_gen, old_token)) = TOKENS
+        .write()
+        .await
+        .insert(candidate.id.clone(), (generation, dev_token.clone()))
+    {
+        log::info!(
+            "Cancelling previous task gen={} for {}",
+            old_gen,
+            candidate.id
+        );
+        old_token.cancel();
+    }
+
+    tracker.spawn(device_task(candidate, generation, dev_token));
+}
+
+pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError> {
     log::info!("Scanning for StreamDock 293V2 (0x5500:0x1001)...");
     for dev in list_devices(&QUERIES).await? {
         if let Some(candidate) = device_info_to_candidate(dev.clone()) {
             log::info!("Found connected device: {:?}", candidate.id);
-            let dev_token = CancellationToken::new();
-            TOKENS
-                .write()
-                .await
-                .insert(candidate.id.clone(), dev_token.clone());
-            tracker.spawn(device_task(candidate, dev_token));
+            spawn_device(candidate).await;
         }
     }
 
@@ -66,19 +81,15 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
                     if DEVICES.read().await.contains_key(&candidate.id) {
                         continue;
                     }
-                    let dev_token = CancellationToken::new();
-                    TOKENS
-                        .write()
-                        .await
-                        .insert(candidate.id.clone(), dev_token.clone());
-                    tracker.spawn(device_task(candidate, dev_token));
+                    spawn_device(candidate).await;
                 }
             }
             DeviceLifecycleEvent::Disconnected(info) => {
                 if let Some(id) = get_device_id(&info) {
-                    if let Some(dev_token) = TOKENS.write().await.remove(&id) {
+                    if let Some((_, dev_token)) = TOKENS.write().await.remove(&id) {
                         dev_token.cancel();
                     }
+                    FLUSH_NOTIFY.write().await.remove(&id);
                     DEVICES.write().await.remove(&id);
                     let _ = device_plugin::unregister_device(id.clone()).await;
                     log::info!("Disconnected device {}", id);

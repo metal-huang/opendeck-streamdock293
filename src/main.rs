@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     process::exit,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use device::{handle_error, handle_set_image};
@@ -19,11 +22,21 @@ mod inputs;
 mod mappings;
 mod watcher;
 
-pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
+pub static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+pub type DeviceEntry = (u64, Arc<Device>);
+pub type TokenEntry = (u64, CancellationToken);
+pub type FlushEntry = (u64, Arc<Notify>);
+
+pub static DEVICES: LazyLock<RwLock<HashMap<String, DeviceEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-pub static TOKENS: LazyLock<RwLock<HashMap<String, CancellationToken>>> =
+pub static TOKENS: LazyLock<RwLock<HashMap<String, TokenEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-pub static FLUSH_NOTIFY: LazyLock<RwLock<HashMap<String, Arc<Notify>>>> =
+pub static FLUSH_NOTIFY: LazyLock<RwLock<HashMap<String, FlushEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 pub static TRACKER: LazyLock<Mutex<TaskTracker>> = LazyLock::new(|| Mutex::new(TaskTracker::new()));
 
@@ -40,7 +53,7 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         TOKENS
             .write()
             .await
-            .insert("_watcher_task".to_string(), token);
+            .insert("_watcher_task".to_string(), (0, token));
         log::info!("StreamDock 293V2 plugin initialized");
         Ok(())
     }
@@ -50,10 +63,10 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
             return Ok(());
         }
         let id = event.device.clone();
-        let device = DEVICES.read().await.get(&id).cloned();
-        if let Some(device) = device {
-            if let Err(err) = handle_set_image(&device, &id, event).await {
-                handle_error(&id, err).await;
+        let entry = DEVICES.read().await.get(&id).cloned();
+        if let Some((generation, device)) = entry {
+            if let Err(err) = handle_set_image(&device, &id, generation, event).await {
+                handle_error(&id, generation, err).await;
             }
         } else {
             log::warn!("setImage for unknown device: {}", id);
@@ -66,26 +79,27 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         event: SetBrightnessEvent,
     ) -> OpenActionResult<()> {
         let id = event.device.clone();
-        let device = DEVICES.read().await.get(&id).cloned();
-        if let Some(device) = device
+        let entry = DEVICES.read().await.get(&id).cloned();
+        if let Some((generation, device)) = entry
             && let Err(err) = device.set_brightness(event.brightness).await
         {
-            handle_error(&id, err).await;
+            handle_error(&id, generation, err).await;
         }
         Ok(())
     }
 
     async fn system_did_wake_up(&self, _event: SystemDidWakeUpEvent) -> OpenActionResult<()> {
         log::info!("System woke up, resetting StreamDock 293V2");
-        let snapshot: Vec<(String, Arc<Device>)> = DEVICES
+        let snapshot: Vec<(String, u64, Arc<Device>)> = DEVICES
             .read()
             .await
             .iter()
-            .map(|(id, dev)| (id.clone(), dev.clone()))
+            .map(|(id, (generation, dev))| (id.clone(), *generation, dev.clone()))
             .collect();
-        for (id, device) in snapshot {
+
+        for (id, generation, device) in snapshot {
             if let Err(err) = device.reset().await {
-                handle_error(&id, err).await;
+                handle_error(&id, generation, err).await;
                 continue;
             }
             let _ = device_plugin::rerender_images(id).await;
@@ -96,7 +110,7 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
 
 async fn shutdown() {
     let tokens = TOKENS.write().await;
-    for token in tokens.values() {
+    for (_, token) in tokens.values() {
         token.cancel();
     }
 }
