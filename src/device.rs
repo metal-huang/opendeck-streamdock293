@@ -35,7 +35,7 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     .await;
 
     let device = match device {
-        Ok(device) => device,
+        Ok(device) => Arc::new(device),
         Err(err) => {
             handle_error(&candidate.id, err).await;
             log::error!("Device init failed for {:?}", candidate);
@@ -48,7 +48,10 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         .write()
         .await
         .insert(candidate.id.clone(), flush_notify.clone());
-    DEVICES.write().await.insert(candidate.id.clone(), device);
+    DEVICES
+        .write()
+        .await
+        .insert(candidate.id.clone(), device.clone());
 
     log::info!(
         "Registering device {} ({}x{})",
@@ -82,7 +85,7 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     FLUSH_NOTIFY.write().await.remove(&candidate.id);
     log::info!("Shutting down device {:?}", candidate);
 
-    if let Some(device) = DEVICES.read().await.get(&candidate.id) {
+    if let Some(device) = DEVICES.read().await.get(&candidate.id).cloned() {
         device.shutdown().await.ok();
     }
 
@@ -122,14 +125,12 @@ async fn device_flush_task(id: &str, notify: Arc<Notify>, token: CancellationTok
             }
         }
 
-        let flush_result = {
-            let guard = DEVICES.read().await;
-            if let Some(device) = guard.get(id) {
-                log::info!("Flushing pending images to {}", id);
-                device.flush().await
-            } else {
-                Ok(())
-            }
+        let device = DEVICES.read().await.get(id).cloned();
+        let flush_result = if let Some(device) = device {
+            log::info!("Flushing pending images to {}", id);
+            device.flush().await
+        } else {
+            Ok(())
         };
         if let Err(err) = flush_result {
             handle_error(id, err).await;
@@ -146,13 +147,11 @@ async fn device_keepalive_task(id: &str, token: CancellationToken) {
             _ = interval.tick() => {}
             _ = token.cancelled() => break,
         }
-        let res = {
-            let guard = DEVICES.read().await;
-            if let Some(device) = guard.get(id) {
-                device.keep_alive().await
-            } else {
-                Ok(())
-            }
+        let device = DEVICES.read().await.get(id).cloned();
+        let res = if let Some(device) = device {
+            device.keep_alive().await
+        } else {
+            Ok(())
         };
         if let Err(err) = res {
             log::warn!("Keepalive failed for {}: {}", id, err);
