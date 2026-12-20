@@ -36,19 +36,34 @@ pub fn reset_held_state() {
 }
 
 pub fn process_input(input: u8, state: u8) -> Result<DeviceInput, MirajazzError> {
-    log::info!("Input wire_code={}, state=0x{:02X}", input, state);
-
+    // Key 0 is used by non-key command ACKs (e.g. "ACK\0\0OK\0\0\0\0"); never treat it as
+    // a synthetic release-all event, otherwise holding a key during an image upload drops it.
     if input == 0 {
-        HELD_MASK.store(0, Ordering::Release);
-        return Ok(DeviceInput::ButtonStateChange(vec![false; KEY_COUNT]));
+        log::debug!(
+            "Ignoring non-key input report (wire_code=0, state=0x{:02X})",
+            state
+        );
+        return Ok(DeviceInput::NoData);
+    }
+
+    if state > 1 {
+        log::warn!(
+            "Ignoring unexpected key state (wire_code={}, state=0x{:02X})",
+            input,
+            state
+        );
+        return Ok(DeviceInput::NoData);
     }
 
     let Some(idx) = device_to_opendeck(input) else {
-        return Err(MirajazzError::BadData);
+        log::warn!("Ignoring out-of-range key wire_code={}", input);
+        return Ok(DeviceInput::NoData);
     };
 
+    log::info!("Input wire_code={}, state=0x{:02X}", input, state);
+
     let bit = 1u16 << idx;
-    let mask = if state != 0 {
+    let mask = if state == 1 {
         HELD_MASK.fetch_or(bit, Ordering::AcqRel) | bit
     } else {
         HELD_MASK.fetch_and(!bit, Ordering::AcqRel) & !bit
@@ -56,4 +71,48 @@ pub fn process_input(input: u8, state: u8) -> Result<DeviceInput, MirajazzError>
 
     let buttons = (0..KEY_COUNT).map(|i| (mask & (1u16 << i)) != 0).collect();
     Ok(DeviceInput::ButtonStateChange(buttons))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_ack_key_zero_does_not_release_held_key() {
+        reset_held_state();
+        let down = process_input(1, 1).unwrap();
+        let DeviceInput::ButtonStateChange(b) = down else {
+            panic!("expected ButtonStateChange");
+        };
+        assert!(b[0]);
+
+        // Command ACK with key=0 must return NoData and keep key 0 held
+        let ack = process_input(0, 0).unwrap();
+        assert!(matches!(ack, DeviceInput::NoData));
+
+        // Pressing key 10 while key 1 is still held keeps BOTH held
+        let both = process_input(10, 1).unwrap();
+        let DeviceInput::ButtonStateChange(b2) = both else {
+            panic!("expected ButtonStateChange");
+        };
+        assert!(b2[0] && b2[9]);
+
+        // Releasing key 1 leaves key 10 held
+        let rel1 = process_input(1, 0).unwrap();
+        let DeviceInput::ButtonStateChange(b3) = rel1 else {
+            panic!("expected ButtonStateChange");
+        };
+        assert!(!b3[0] && b3[9]);
+
+        // Invalid state byte is ignored without touching held state
+        let bad_state = process_input(10, 0x7F).unwrap();
+        assert!(matches!(bad_state, DeviceInput::NoData));
+
+        // Releasing key 10 clears all
+        let rel10 = process_input(10, 0).unwrap();
+        let DeviceInput::ButtonStateChange(b4) = rel10 else {
+            panic!("expected ButtonStateChange");
+        };
+        assert!(b4.iter().all(|&x| !x));
+    }
 }
