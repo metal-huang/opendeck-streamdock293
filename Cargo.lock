@@ -569,6 +569,7 @@ dependencies = [
  "simplelog",
  "tokio",
  "tokio-util",
+ "windows-sys",
 ]
 
 [[package]]

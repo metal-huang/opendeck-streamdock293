@@ -9,7 +9,7 @@ use std::{
 
 use device::{handle_error, handle_set_image};
 use mirajazz::device::Device;
-use openaction::{async_trait, device_plugin, global_events::*, *};
+use openaction::{async_trait, global_events::*, *};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use watcher::watcher_task;
@@ -20,6 +20,7 @@ use tokio::signal::unix::{SignalKind, signal};
 mod device;
 mod inputs;
 mod mappings;
+mod power;
 mod watcher;
 
 pub static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -50,16 +51,24 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         let tracker = TRACKER.lock().await.clone();
         let token = CancellationToken::new();
         tracker.spawn(watcher_task(token.clone()));
-        TOKENS
-            .write()
-            .await
-            .insert("_watcher_task".to_string(), (0, token));
+
+        let power_token = CancellationToken::new();
+        power::start_power_monitor(power_token.clone()).await;
+
+        let mut tokens = TOKENS.write().await;
+        tokens.insert("_watcher_task".to_string(), (0, token));
+        tokens.insert("_power_monitor".to_string(), (0, power_token));
+        drop(tokens);
+
         log::info!("StreamDock 293V2 plugin initialized");
         Ok(())
     }
 
     async fn device_plugin_set_image(&self, event: SetImageEvent) -> OpenActionResult<()> {
         if event.controller.as_deref() == Some("Encoder") {
+            return Ok(());
+        }
+        if power::is_sleeping() {
             return Ok(());
         }
         let id = event.device.clone();
@@ -81,7 +90,9 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         let id = event.device.clone();
         let entry = DEVICES.read().await.get(&id).cloned();
         if let Some((generation, device)) = entry
-            && let Err(err) = device.set_brightness(event.brightness).await
+            && let power::BrightnessUpdateAction::ApplyNow(brightness) =
+                power::on_set_brightness(&id, generation, event.brightness)
+            && let Err(err) = device.set_brightness(brightness).await
         {
             handle_error(&id, generation, err).await;
         }
@@ -89,21 +100,8 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
     }
 
     async fn system_did_wake_up(&self, _event: SystemDidWakeUpEvent) -> OpenActionResult<()> {
-        log::info!("System woke up, resetting StreamDock 293V2");
-        let snapshot: Vec<(String, u64, Arc<Device>)> = DEVICES
-            .read()
-            .await
-            .iter()
-            .map(|(id, (generation, dev))| (id.clone(), *generation, dev.clone()))
-            .collect();
-
-        for (id, generation, device) in snapshot {
-            if let Err(err) = device.reset().await {
-                handle_error(&id, generation, err).await;
-                continue;
-            }
-            let _ = device_plugin::rerender_images(id).await;
-        }
+        log::info!("System woke up event received from OpenDeck");
+        power::trigger_wake(power::WakeSource::OpenAction);
         Ok(())
     }
 }
@@ -132,7 +130,7 @@ async fn sigterm() {
 
 #[cfg(target_os = "windows")]
 async fn sigterm() {
-    std::future::pending::<()>().await;
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]

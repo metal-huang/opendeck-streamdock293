@@ -11,7 +11,7 @@ use crate::{
     DEVICES, FLUSH_NOTIFY, TOKENS, TRACKER,
     device::device_task,
     mappings::{CandidateDevice, DEVICE_NAMESPACE, Kind, QUERIES},
-    next_generation,
+    next_generation, power,
 };
 
 fn get_device_id(dev: &HidDeviceInfo) -> Option<String> {
@@ -90,7 +90,9 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
                         dev_token.cancel();
                     }
                     FLUSH_NOTIFY.write().await.remove(&id);
-                    DEVICES.write().await.remove(&id);
+                    if let Some((generation, _)) = DEVICES.write().await.remove(&id) {
+                        power::on_device_removed(&id, generation);
+                    }
                     let _ = device_plugin::unregister_device(id.clone()).await;
                     log::info!("Disconnected device {}", id);
                 }

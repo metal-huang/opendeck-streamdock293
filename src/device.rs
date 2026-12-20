@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use data_url::DataUrl;
 use mirajazz::{device::Device, error::MirajazzError, state::DeviceStateUpdate};
@@ -10,6 +13,7 @@ use crate::{
     DEVICES, FLUSH_NOTIFY, TOKENS,
     inputs::{opendeck_to_device, reset_held_state},
     mappings::{COL_COUNT, CandidateDevice, ENCODER_COUNT, KEY_COUNT, Kind, ROW_COUNT},
+    power::{self, DEFAULT_BRIGHTNESS, WakeSource},
 };
 
 pub async fn device_task(candidate: CandidateDevice, generation: u64, token: CancellationToken) {
@@ -30,7 +34,7 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
             .with_max_image_bytes(10240)
             .with_supports_both_keypress_states(true);
 
-        device.set_brightness(35).await?;
+        device.set_brightness(DEFAULT_BRIGHTNESS).await?;
         device.clear_all_button_images().await?;
         device.flush().await?;
 
@@ -65,6 +69,7 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
         .write()
         .await
         .insert(candidate.id.clone(), (generation, device.clone()));
+    power::on_device_connected(&candidate.id, generation, DEFAULT_BRIGHTNESS);
 
     log::info!(
         "Registering device {} ({}x{}, gen={})",
@@ -107,6 +112,7 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
 }
 
 async fn cleanup_generation(id: &str, generation: u64) {
+    power::on_device_removed(id, generation);
     {
         let mut flush = FLUSH_NOTIFY.write().await;
         if flush.get(id).is_some_and(|(g, _)| *g == generation) {
@@ -203,13 +209,34 @@ async fn device_keepalive_task(
     device: Arc<Device>,
     token: CancellationToken,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(8));
+    const HEARTBEAT_SECS: u64 = 8;
+    let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     interval.tick().await;
+    let mut last_tick = Instant::now();
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             _ = token.cancelled() => break,
         }
+
+        let now = Instant::now();
+        let gap = now.saturating_duration_since(last_tick);
+        last_tick = now;
+
+        if power::is_sleeping() {
+            continue;
+        }
+
+        if gap > Duration::from_secs(HEARTBEAT_SECS * 2) {
+            log::info!(
+                "Heartbeat gap {:?} detected for {} (gen={}); triggering wake recovery",
+                gap,
+                id,
+                generation
+            );
+            power::trigger_wake(WakeSource::HeartbeatGap);
+        }
+
         if let Err(err) = device.keep_alive().await {
             log::warn!("Keepalive failed for {} (gen={}): {}", id, generation, err);
             handle_error(id, generation, err).await;
