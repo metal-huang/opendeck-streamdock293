@@ -19,7 +19,7 @@ mod inputs;
 mod mappings;
 mod watcher;
 
-pub static DEVICES: LazyLock<RwLock<HashMap<String, Device>>> =
+pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 pub static TOKENS: LazyLock<RwLock<HashMap<String, CancellationToken>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -50,12 +50,13 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
             return Ok(());
         }
         let id = event.device.clone();
-        if let Some(device) = DEVICES.read().await.get(&event.device) {
-            if let Err(err) = handle_set_image(device, &id, event).await {
+        let device = DEVICES.read().await.get(&id).cloned();
+        if let Some(device) = device {
+            if let Err(err) = handle_set_image(&device, &id, event).await {
                 handle_error(&id, err).await;
             }
         } else {
-            log::warn!("setImage for unknown device: {}", event.device);
+            log::warn!("setImage for unknown device: {}", id);
         }
         Ok(())
     }
@@ -65,7 +66,8 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         event: SetBrightnessEvent,
     ) -> OpenActionResult<()> {
         let id = event.device.clone();
-        if let Some(device) = DEVICES.read().await.get(&event.device)
+        let device = DEVICES.read().await.get(&id).cloned();
+        if let Some(device) = device
             && let Err(err) = device.set_brightness(event.brightness).await
         {
             handle_error(&id, err).await;
@@ -75,10 +77,18 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
 
     async fn system_did_wake_up(&self, _event: SystemDidWakeUpEvent) -> OpenActionResult<()> {
         log::info!("System woke up, resetting StreamDock 293V2");
-        let devices = DEVICES.read().await;
-        for (id, device) in devices.iter() {
-            let _ = device.reset().await;
-            let _ = device_plugin::rerender_images(id.clone()).await;
+        let snapshot: Vec<(String, Arc<Device>)> = DEVICES
+            .read()
+            .await
+            .iter()
+            .map(|(id, dev)| (id.clone(), dev.clone()))
+            .collect();
+        for (id, device) in snapshot {
+            if let Err(err) = device.reset().await {
+                handle_error(&id, err).await;
+                continue;
+            }
+            let _ = device_plugin::rerender_images(id).await;
         }
         Ok(())
     }
