@@ -154,13 +154,27 @@ async fn cleanup_generation(id: &str, generation: u64) {
     power::on_device_removed(id, generation);
 }
 
-pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool {
-    log::error!("Device {} (gen={}) error: {}", id, generation, err);
+const IPC_UNREGISTER_TIMEOUT: Duration = Duration::from_secs(2);
 
-    if matches!(err, MirajazzError::ImageError(_) | MirajazzError::BadData) {
-        return true;
+async fn run_bounded_unregister<F, T>(
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+    unregister_fut: F,
+) -> bool
+where
+    F: std::future::Future<Output = T>,
+{
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => false,
+            res = tokio::time::timeout(timeout, unregister_fut) => res.is_ok(),
+        },
+        None => tokio::time::timeout(timeout, unregister_fut).await.is_ok(),
     }
+}
 
+pub async fn deregister_and_cleanup(id: &str, generation: u64, cancel: Option<&CancellationToken>) {
     let is_current = {
         let devices = DEVICES.read().await;
         let tokens = TOKENS.read().await;
@@ -170,15 +184,27 @@ pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool
 
     if !is_current {
         log::info!(
-            "Ignoring stale error for {} (gen={} already superseded)",
+            "Ignoring stale cleanup for {} (gen={} already superseded)",
             id,
             generation
         );
-        return false;
+        return;
     }
 
     log::info!("Deregistering device {} (gen={})", id, generation);
-    let _ = device_plugin::unregister_device(id.to_owned()).await;
+    if !run_bounded_unregister(
+        IPC_UNREGISTER_TIMEOUT,
+        cancel,
+        device_plugin::unregister_device(id.to_owned()),
+    )
+    .await
+    {
+        log::warn!(
+            "Unregister IPC timed out or cancelled for {} (gen={}); proceeding with local cleanup",
+            id,
+            generation
+        );
+    }
 
     let cancel_token = {
         let tokens = TOKENS.read().await;
@@ -192,6 +218,25 @@ pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool
     }
 
     cleanup_generation(id, generation).await;
+}
+
+pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool {
+    handle_error_with_cancel(id, generation, err, None).await
+}
+
+pub async fn handle_error_with_cancel(
+    id: &str,
+    generation: u64,
+    err: MirajazzError,
+    cancel: Option<&CancellationToken>,
+) -> bool {
+    log::error!("Device {} (gen={}) error: {}", id, generation, err);
+
+    if matches!(err, MirajazzError::ImageError(_) | MirajazzError::BadData) {
+        return true;
+    }
+
+    deregister_and_cleanup(id, generation, cancel).await;
     false
 }
 
@@ -440,5 +485,36 @@ mod tests {
         let m4 = m3 + Duration::from_secs(8);
         let w4 = w3 - Duration::from_secs(300);
         assert_eq!(detector.observe(m4, w4), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_unregister_returns_promptly_on_timeout_and_cancel() {
+        // Hung unregister IPC times out cleanly so local cleanup always runs
+        let completed = run_bounded_unregister(
+            Duration::from_millis(30),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(!completed);
+
+        // Hung unregister IPC cancels immediately when worker token is cancelled
+        let token = CancellationToken::new();
+        let cancel_clone = token.clone();
+        let waiter = tokio::spawn(async move {
+            run_bounded_unregister(
+                Duration::from_secs(60),
+                Some(&cancel_clone),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        token.cancel();
+        let completed = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("cancelled unregister must return promptly")
+            .expect("task join");
+        assert!(!completed);
     }
 }

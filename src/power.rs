@@ -9,7 +9,10 @@ use openaction::device_plugin;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{DEVICES, TRACKER, device::handle_error};
+use crate::{
+    DEVICES, TRACKER,
+    device::{deregister_and_cleanup, handle_error_with_cancel},
+};
 
 pub const DEFAULT_BRIGHTNESS: u8 = 35;
 
@@ -24,6 +27,8 @@ const SHUTDOWN_ACK_WAIT: Duration = Duration::from_millis(450);
 #[cfg(target_os = "windows")]
 const WINDOW_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RESUME_SETTLE_DELAY: Duration = Duration::from_millis(750);
+const WAKE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_WAKE_RETRIES: u8 = 3;
 const WAKE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(3);
 const HEARTBEAT_WAKE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(20);
 
@@ -70,6 +75,13 @@ pub enum WakeDecision {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeRetryAction {
+    Schedule(WakeDecision),
+    Exhausted,
+    Ignored,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SleepDeviceTarget {
     pub id: String,
@@ -92,6 +104,7 @@ struct DevicePowerState {
     last_nonzero_brightness: u8,
     saved_brightness_before_sleep: Option<u8>,
     is_sleeping: bool,
+    wake_retries: u8,
 }
 
 #[derive(Debug)]
@@ -162,6 +175,7 @@ impl PowerStateMachine {
                 last_nonzero_brightness: last_nonzero,
                 saved_brightness_before_sleep: system_sleeping.then_some(last_nonzero),
                 is_sleeping: system_sleeping,
+                wake_retries: 0,
             },
         );
         if system_sleeping {
@@ -240,6 +254,7 @@ impl PowerStateMachine {
 
         let mut targets = Vec::new();
         for (id, entry) in &mut self.devices {
+            entry.wake_retries = 0;
             if entry.is_sleeping {
                 continue;
             }
@@ -401,6 +416,55 @@ impl PowerStateMachine {
 
     pub fn finish_wake_batch(&mut self) {
         self.wake_in_progress = false;
+    }
+
+    pub fn on_wake_target_succeeded(&mut self, id: &str, generation: u64) {
+        if let Some(entry) = self.devices.get_mut(id)
+            && entry.generation == generation
+        {
+            entry.wake_retries = 0;
+        }
+    }
+
+    /// Restores pending wake state for a device whose wake/rerender timed out or failed transiently,
+    /// scheduling a bounded retry instead of silently leaving the panel dark or blank.
+    pub fn on_wake_target_timeout(
+        &mut self,
+        id: &str,
+        generation: u64,
+        target_brightness: u8,
+        now: Instant,
+    ) -> WakeRetryAction {
+        if self.reasons != 0 {
+            return WakeRetryAction::Ignored;
+        }
+        let Some(entry) = self.devices.get_mut(id) else {
+            return WakeRetryAction::Ignored;
+        };
+        if entry.generation != generation {
+            return WakeRetryAction::Ignored;
+        }
+        if entry.wake_retries >= MAX_WAKE_RETRIES {
+            return WakeRetryAction::Exhausted;
+        }
+
+        entry.wake_retries += 1;
+        entry.is_sleeping = true;
+        entry.saved_brightness_before_sleep = Some(target_brightness);
+        self.needs_usb_reset = true;
+        self.last_wake_completed_at = None;
+
+        if self.wake_pending {
+            return WakeRetryAction::Schedule(WakeDecision::Coalesced);
+        }
+
+        self.wake_pending = true;
+        self.pending_wake_cutoff = Some(now);
+        self.wake_generation = self.wake_generation.wrapping_add(1);
+        WakeRetryAction::Schedule(WakeDecision::Schedule {
+            delay: WAKE_RETRY_DELAY,
+            wake_generation: self.wake_generation,
+        })
     }
 }
 
@@ -667,7 +731,7 @@ async fn power_worker_task(
                 }
             }
             PowerCommand::ExecuteWake { wake_generation } => {
-                execute_wake_batch(wake_generation, &token).await;
+                execute_wake_batch(wake_generation, &tx, &tracker, &token).await;
             }
         }
     }
@@ -687,6 +751,25 @@ async fn power_worker_task(
     }
 }
 
+fn schedule_delayed_wake(
+    delay: Duration,
+    wake_generation: u64,
+    tx: &mpsc::UnboundedSender<PowerCommand>,
+    tracker: &tokio_util::task::TaskTracker,
+    token: &CancellationToken,
+) {
+    let tx = tx.clone();
+    let token = token.clone();
+    tracker.spawn(async move {
+        tokio::select! {
+            _ = token.cancelled() => {}
+            _ = tokio::time::sleep(delay) => {
+                let _ = tx.send(PowerCommand::ExecuteWake { wake_generation });
+            }
+        }
+    });
+}
+
 async fn handle_wake_decision(
     decision: WakeDecision,
     tx: &mpsc::UnboundedSender<PowerCommand>,
@@ -699,18 +782,9 @@ async fn handle_wake_decision(
     } = decision
     {
         if delay.is_zero() {
-            execute_wake_batch(wake_generation, token).await;
+            execute_wake_batch(wake_generation, tx, tracker, token).await;
         } else {
-            let tx = tx.clone();
-            let token = token.clone();
-            tracker.spawn(async move {
-                tokio::select! {
-                    _ = token.cancelled() => {}
-                    _ = tokio::time::sleep(delay) => {
-                        let _ = tx.send(PowerCommand::ExecuteWake { wake_generation });
-                    }
-                }
-            });
+            schedule_delayed_wake(delay, wake_generation, tx, tracker, token);
         }
     }
 }
@@ -862,7 +936,7 @@ async fn execute_set_brightness(id: &str, brightness: u8, token: &CancellationTo
         {
             BoundedOutcome::Completed(Ok(())) | BoundedOutcome::Cancelled => {}
             BoundedOutcome::Completed(Err(err)) => {
-                handle_error(id, generation, err).await;
+                handle_error_with_cancel(id, generation, err, Some(token)).await;
             }
             BoundedOutcome::TimedOut => {
                 log::warn!(
@@ -884,7 +958,12 @@ impl Drop for WakeInProgressGuard {
     }
 }
 
-async fn execute_wake_batch(wake_generation: u64, token: &CancellationToken) {
+async fn execute_wake_batch(
+    wake_generation: u64,
+    tx: &mpsc::UnboundedSender<PowerCommand>,
+    tracker: &tokio_util::task::TaskTracker,
+    token: &CancellationToken,
+) {
     let targets = lock_state().take_wake_batch_if_current(wake_generation, Instant::now());
     if targets.is_empty() {
         return;
@@ -918,7 +997,7 @@ async fn execute_wake_batch(wake_generation: u64, token: &CancellationToken) {
         {
             BoundedOutcome::Completed(Ok(())) => {}
             BoundedOutcome::Completed(Err(err)) => {
-                handle_error(&target.id, target.generation, err).await;
+                handle_error_with_cancel(&target.id, target.generation, err, Some(token)).await;
                 continue;
             }
             BoundedOutcome::TimedOut => {
@@ -928,6 +1007,7 @@ async fn execute_wake_batch(wake_generation: u64, token: &CancellationToken) {
                     target.generation,
                     HID_WAKE_TIMEOUT
                 );
+                handle_wake_timeout_retry(&target, tx, tracker, token).await;
                 continue;
             }
             BoundedOutcome::Cancelled => break,
@@ -940,15 +1020,64 @@ async fn execute_wake_batch(wake_generation: u64, token: &CancellationToken) {
         )
         .await
         {
-            BoundedOutcome::Completed(_) => {}
+            BoundedOutcome::Completed(Ok(())) => {
+                lock_state().on_wake_target_succeeded(&target.id, target.generation);
+            }
+            BoundedOutcome::Completed(Err(err)) => {
+                log::warn!(
+                    "Failed to rerender images for {} (gen={}) after wake: {}",
+                    target.id,
+                    target.generation,
+                    err
+                );
+                handle_wake_timeout_retry(&target, tx, tracker, token).await;
+            }
             BoundedOutcome::TimedOut => {
                 log::warn!(
                     "Timed out rerendering images for {} (gen={}) after wake",
                     target.id,
                     target.generation
                 );
+                handle_wake_timeout_retry(&target, tx, tracker, token).await;
             }
             BoundedOutcome::Cancelled => break,
+        }
+    }
+}
+
+async fn handle_wake_timeout_retry(
+    target: &WakeDeviceTarget,
+    tx: &mpsc::UnboundedSender<PowerCommand>,
+    tracker: &tokio_util::task::TaskTracker,
+    token: &CancellationToken,
+) {
+    let action = lock_state().on_wake_target_timeout(
+        &target.id,
+        target.generation,
+        target.target_brightness,
+        Instant::now(),
+    );
+    match action {
+        WakeRetryAction::Schedule(WakeDecision::Schedule {
+            delay,
+            wake_generation,
+        }) => {
+            log::info!(
+                "Scheduling wake retry for {} (gen={}) in {:?}",
+                target.id,
+                target.generation,
+                delay
+            );
+            schedule_delayed_wake(delay, wake_generation, tx, tracker, token);
+        }
+        WakeRetryAction::Schedule(_) | WakeRetryAction::Ignored => {}
+        WakeRetryAction::Exhausted => {
+            log::error!(
+                "Wake retries exhausted for {} (gen={}); deregistering for reconnect",
+                target.id,
+                target.generation
+            );
+            deregister_and_cleanup(&target.id, target.generation, Some(token)).await;
         }
     }
 }
@@ -1709,6 +1838,72 @@ mod tests {
 
         sm.finish_wake_batch();
         assert!(!sm.is_keepalive_suppressed());
+    }
+
+    #[test]
+    fn wake_timeout_requeues_until_success_or_exhausted() {
+        let t0 = Instant::now();
+        let mut sm = PowerStateMachine::new(true);
+        sm.on_device_connected("dev1", 1, 72, t0);
+        sm.on_enter_sleep(SleepReason::Suspend);
+
+        let t1 = t0 + Duration::from_secs(10);
+        let WakeDecision::Schedule {
+            wake_generation: wg1,
+            delay,
+        } = sm.on_wake_signal(WakeSource::PowerResume, t1)
+        else {
+            panic!("expected Schedule");
+        };
+
+        let batch1 = sm.take_wake_batch_if_current(wg1, t1 + delay);
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].target_brightness, 72);
+
+        // First wake times out -> must restore sleeping/saved brightness and schedule retry
+        let t_retry1 = t1 + delay + HID_WAKE_TIMEOUT;
+        let WakeRetryAction::Schedule(WakeDecision::Schedule {
+            delay: r_delay,
+            wake_generation: wg2,
+        }) = sm.on_wake_target_timeout("dev1", 1, 72, t_retry1)
+        else {
+            panic!("expected Schedule retry");
+        };
+        assert_eq!(r_delay, WAKE_RETRY_DELAY);
+        assert!(sm.is_sleeping());
+        assert!(sm.is_keepalive_suppressed());
+        sm.finish_wake_batch();
+        assert!(sm.is_keepalive_suppressed());
+
+        // Second attempt runs and succeeds
+        let batch2 = sm.take_wake_batch_if_current(wg2, t_retry1 + r_delay);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].target_brightness, 72);
+        sm.on_wake_target_succeeded("dev1", 1);
+        sm.finish_wake_batch();
+        assert!(!sm.is_sleeping());
+        assert!(!sm.is_keepalive_suppressed());
+
+        // Exhausting MAX_WAKE_RETRIES triggers Exhausted for reconnect cleanup
+        let mut t = t_retry1 + Duration::from_secs(5);
+        for attempt in 0..MAX_WAKE_RETRIES {
+            let act = sm.on_wake_target_timeout("dev1", 1, 72, t);
+            let WakeRetryAction::Schedule(WakeDecision::Schedule {
+                wake_generation: wg,
+                ..
+            }) = act
+            else {
+                panic!("attempt {} expected Schedule, got {:?}", attempt, act);
+            };
+            let b = sm.take_wake_batch_if_current(wg, t + WAKE_RETRY_DELAY);
+            assert_eq!(b.len(), 1);
+            sm.finish_wake_batch();
+            t += WAKE_RETRY_DELAY + HID_WAKE_TIMEOUT;
+        }
+        assert_eq!(
+            sm.on_wake_target_timeout("dev1", 1, 72, t),
+            WakeRetryAction::Exhausted
+        );
     }
 
     #[tokio::test]
