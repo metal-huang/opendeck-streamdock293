@@ -1,6 +1,6 @@
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use data_url::DataUrl;
@@ -34,10 +34,6 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
             .with_max_image_bytes(10240)
             .with_supports_both_keypress_states(true);
 
-        device.set_brightness(DEFAULT_BRIGHTNESS).await?;
-        device.clear_all_button_images().await?;
-        device.flush().await?;
-
         Ok(device)
     }()
     .await;
@@ -47,7 +43,7 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
         Err(err) => {
             handle_error(&candidate.id, generation, err).await;
             log::error!(
-                "Device init failed (gen={}) for {:?}",
+                "Device connect failed (gen={}) for {:?}",
                 generation,
                 candidate
             );
@@ -69,7 +65,32 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
         .write()
         .await
         .insert(candidate.id.clone(), (generation, device.clone()));
-    power::on_device_connected(&candidate.id, generation, DEFAULT_BRIGHTNESS);
+
+    match power::init_connected_device(&candidate.id, generation, DEFAULT_BRIGHTNESS, &token).await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            cleanup_generation(&candidate.id, generation).await;
+            device.shutdown().await.ok();
+            return;
+        }
+        Err(err) => {
+            handle_error(&candidate.id, generation, err).await;
+            log::error!(
+                "Device init failed (gen={}) for {:?}",
+                generation,
+                candidate
+            );
+            device.shutdown().await.ok();
+            return;
+        }
+    }
+
+    if token.is_cancelled() {
+        cleanup_generation(&candidate.id, generation).await;
+        device.shutdown().await.ok();
+        return;
+    }
 
     log::info!(
         "Registering device {} ({}x{}, gen={})",
@@ -112,7 +133,6 @@ pub async fn device_task(candidate: CandidateDevice, generation: u64, token: Can
 }
 
 async fn cleanup_generation(id: &str, generation: u64) {
-    power::on_device_removed(id, generation);
     {
         let mut flush = FLUSH_NOTIFY.write().await;
         if flush.get(id).is_some_and(|(g, _)| *g == generation) {
@@ -131,6 +151,7 @@ async fn cleanup_generation(id: &str, generation: u64) {
             tokens.remove(id);
         }
     }
+    power::on_device_removed(id, generation);
 }
 
 pub async fn handle_error(id: &str, generation: u64, err: MirajazzError) -> bool {
@@ -203,6 +224,36 @@ async fn device_flush_task(
     }
 }
 
+struct HeartbeatGapDetector {
+    threshold: Duration,
+    last_monotonic: Instant,
+    last_wall: SystemTime,
+}
+
+impl HeartbeatGapDetector {
+    fn new(threshold: Duration, now_monotonic: Instant, now_wall: SystemTime) -> Self {
+        Self {
+            threshold,
+            last_monotonic: now_monotonic,
+            last_wall: now_wall,
+        }
+    }
+
+    /// Detects OS suspend gaps using both monotonic and wall-clock deltas so platforms where
+    /// `Instant` pauses during suspend (e.g. Linux `CLOCK_MONOTONIC`) still observe wakeups.
+    fn observe(&mut self, now_monotonic: Instant, now_wall: SystemTime) -> Option<Duration> {
+        let monotonic_gap = now_monotonic.saturating_duration_since(self.last_monotonic);
+        let wall_gap = now_wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
+        self.last_monotonic = now_monotonic;
+        self.last_wall = now_wall;
+
+        let effective_gap = monotonic_gap.max(wall_gap);
+        (effective_gap > self.threshold).then_some(effective_gap)
+    }
+}
+
 async fn device_keepalive_task(
     id: &str,
     generation: u64,
@@ -212,29 +263,32 @@ async fn device_keepalive_task(
     const HEARTBEAT_SECS: u64 = 8;
     let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     interval.tick().await;
-    let mut last_tick = Instant::now();
+    let mut gap_detector = HeartbeatGapDetector::new(
+        Duration::from_secs(HEARTBEAT_SECS * 2),
+        Instant::now(),
+        SystemTime::now(),
+    );
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             _ = token.cancelled() => break,
         }
 
-        let now = Instant::now();
-        let gap = now.saturating_duration_since(last_tick);
-        last_tick = now;
+        let detected_gap = gap_detector.observe(Instant::now(), SystemTime::now());
 
-        if power::is_sleeping() {
+        if power::is_keepalive_suppressed() {
             continue;
         }
 
-        if gap > Duration::from_secs(HEARTBEAT_SECS * 2) {
+        if let Some(gap) = detected_gap {
             log::info!(
-                "Heartbeat gap {:?} detected for {} (gen={}); triggering wake recovery",
+                "Heartbeat gap {:?} detected for {} (gen={}); triggering wake recovery and skipping keepalive",
                 gap,
                 id,
                 generation
             );
             power::trigger_wake(WakeSource::HeartbeatGap);
+            continue;
         }
 
         if let Err(err) = device.keep_alive().await {
@@ -354,4 +408,37 @@ pub async fn handle_set_image(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_gap_detector_handles_normal_monotonic_wall_and_backwards_ntp() {
+        let m0 = Instant::now();
+        let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut detector = HeartbeatGapDetector::new(Duration::from_secs(16), m0, w0);
+
+        // Normal 8s heartbeat tick -> no gap
+        let m1 = m0 + Duration::from_secs(8);
+        let w1 = w0 + Duration::from_secs(8);
+        assert_eq!(detector.observe(m1, w1), None);
+
+        // Monotonic clock advances across wake (e.g. Windows QPC) -> triggers gap
+        let m2 = m1 + Duration::from_secs(45);
+        let w2 = w1 + Duration::from_secs(45);
+        assert_eq!(detector.observe(m2, w2), Some(Duration::from_secs(45)));
+
+        // Linux CLOCK_MONOTONIC frozen during suspend: monotonic delta is only 8s,
+        // while wall clock jumps by 120s -> still triggers wake fallback
+        let m3 = m2 + Duration::from_secs(8);
+        let w3 = w2 + Duration::from_secs(120);
+        assert_eq!(detector.observe(m3, w3), Some(Duration::from_secs(120)));
+
+        // Backwards NTP step -> saturates wall_gap to 0, must not false-trigger or panic
+        let m4 = m3 + Duration::from_secs(8);
+        let w4 = w3 - Duration::from_secs(300);
+        assert_eq!(detector.observe(m4, w4), None);
+    }
 }

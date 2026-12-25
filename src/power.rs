@@ -18,6 +18,8 @@ const HID_SLEEP_TIMEOUT: Duration = Duration::from_millis(250);
 const SUSPEND_ACK_WAIT: Duration = Duration::from_millis(600);
 #[cfg(target_os = "windows")]
 const SHUTDOWN_ACK_WAIT: Duration = Duration::from_millis(450);
+#[cfg(target_os = "windows")]
+const WINDOW_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const RESUME_SETTLE_DELAY: Duration = Duration::from_millis(750);
 const WAKE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(3);
 const HEARTBEAT_WAKE_DEBOUNCE_WINDOW: Duration = Duration::from_secs(20);
@@ -44,6 +46,13 @@ pub enum BrightnessUpdateAction {
     ApplyNow(u8),
     DeferUntilWake,
     IgnoreWhileSleeping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectInitAction {
+    Awake { brightness: u8 },
+    Asleep { saved_brightness: u8 },
+    Stale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +97,7 @@ pub struct PowerStateMachine {
     sleep_on_lock: bool,
     needs_usb_reset: bool,
     wake_pending: bool,
+    wake_in_progress: bool,
     wake_generation: u64,
     last_resume_at: Option<Instant>,
     pending_wake_cutoff: Option<Instant>,
@@ -102,6 +112,7 @@ impl PowerStateMachine {
             sleep_on_lock,
             needs_usb_reset: false,
             wake_pending: false,
+            wake_in_progress: false,
             wake_generation: 0,
             last_resume_at: None,
             pending_wake_cutoff: None,
@@ -114,19 +125,23 @@ impl PowerStateMachine {
         self.reasons != 0 || self.devices.values().any(|d| d.is_sleeping)
     }
 
+    pub fn is_keepalive_suppressed(&self) -> bool {
+        self.is_sleeping() || self.wake_pending || self.wake_in_progress
+    }
+
     pub fn on_device_connected(
         &mut self,
         id: &str,
         generation: u64,
         initial_brightness: u8,
         now: Instant,
-    ) {
+    ) -> ConnectInitAction {
         if self
             .devices
             .get(id)
             .is_some_and(|existing| generation < existing.generation)
         {
-            return;
+            return ConnectInitAction::Stale;
         }
         let clamped = initial_brightness.clamp(0, 100);
         let last_nonzero = if clamped > 0 {
@@ -134,6 +149,7 @@ impl PowerStateMachine {
         } else {
             DEFAULT_BRIGHTNESS
         };
+        let system_sleeping = self.reasons != 0;
         self.devices.insert(
             id.to_owned(),
             DevicePowerState {
@@ -141,10 +157,19 @@ impl PowerStateMachine {
                 connected_at: now,
                 active_brightness: clamped,
                 last_nonzero_brightness: last_nonzero,
-                saved_brightness_before_sleep: None,
-                is_sleeping: false,
+                saved_brightness_before_sleep: system_sleeping.then_some(last_nonzero),
+                is_sleeping: system_sleeping,
             },
         );
+        if system_sleeping {
+            ConnectInitAction::Asleep {
+                saved_brightness: last_nonzero,
+            }
+        } else {
+            ConnectInitAction::Awake {
+                brightness: clamped,
+            }
+        }
     }
 
     pub fn on_device_removed(&mut self, id: &str, generation: u64) {
@@ -167,7 +192,11 @@ impl PowerStateMachine {
         let system_sleeping = self.reasons != 0;
 
         let Some(entry) = self.devices.get_mut(id) else {
-            return BrightnessUpdateAction::ApplyNow(clamped);
+            return if system_sleeping {
+                BrightnessUpdateAction::IgnoreWhileSleeping
+            } else {
+                BrightnessUpdateAction::ApplyNow(clamped)
+            };
         };
         if entry.generation != generation {
             return BrightnessUpdateAction::IgnoreWhileSleeping;
@@ -202,6 +231,7 @@ impl PowerStateMachine {
             self.last_resume_at = None;
         }
         self.wake_pending = false;
+        self.wake_in_progress = false;
         self.pending_wake_cutoff = None;
         self.wake_generation = self.wake_generation.wrapping_add(1);
 
@@ -360,7 +390,14 @@ impl PowerStateMachine {
                 target_brightness,
             });
         }
+        if !targets.is_empty() {
+            self.wake_in_progress = true;
+        }
         targets
+    }
+
+    pub fn finish_wake_batch(&mut self) {
+        self.wake_in_progress = false;
     }
 }
 
@@ -379,6 +416,16 @@ pub fn sleep_on_lock_enabled() -> bool {
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum PowerCommand {
+    DeviceConnected {
+        id: String,
+        generation: u64,
+        initial_brightness: u8,
+        reply: tokio::sync::oneshot::Sender<Result<bool, MirajazzError>>,
+    },
+    SetBrightness {
+        id: String,
+        brightness: u8,
+    },
     EnterSleep {
         reason: SleepReason,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
@@ -407,16 +454,62 @@ pub fn is_sleeping() -> bool {
     lock_state().is_sleeping()
 }
 
-pub fn on_device_connected(id: &str, generation: u64, initial_brightness: u8) {
-    lock_state().on_device_connected(id, generation, initial_brightness, Instant::now());
+pub fn is_keepalive_suppressed() -> bool {
+    lock_state().is_keepalive_suppressed()
 }
 
 pub fn on_device_removed(id: &str, generation: u64) {
     lock_state().on_device_removed(id, generation);
 }
 
-pub fn on_set_brightness(id: &str, generation: u64, brightness: u8) -> BrightnessUpdateAction {
-    lock_state().on_set_brightness(id, generation, brightness)
+pub async fn init_connected_device(
+    id: &str,
+    generation: u64,
+    initial_brightness: u8,
+    token: &CancellationToken,
+) -> Result<bool, MirajazzError> {
+    let tx = POWER_TX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+
+    if let Some(tx) = tx {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(PowerCommand::DeviceConnected {
+                id: id.to_owned(),
+                generation,
+                initial_brightness,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(false);
+        }
+
+        tokio::select! {
+            _ = token.cancelled() => Ok(false),
+            res = reply_rx => match res {
+                Ok(result) => result,
+                Err(_) => Ok(false),
+            },
+        }
+    } else {
+        execute_device_connected(id, generation, initial_brightness).await
+    }
+}
+
+pub fn request_set_brightness(id: &str, brightness: u8) {
+    let tx = POWER_TX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(tx) = tx {
+        let _ = tx.send(PowerCommand::SetBrightness {
+            id: id.to_owned(),
+            brightness,
+        });
+    }
 }
 
 pub fn trigger_wake(source: WakeSource) {
@@ -472,6 +565,18 @@ async fn power_worker_task(
         };
 
         match cmd {
+            PowerCommand::DeviceConnected {
+                id,
+                generation,
+                initial_brightness,
+                reply,
+            } => {
+                let result = execute_device_connected(&id, generation, initial_brightness).await;
+                let _ = reply.send(result);
+            }
+            PowerCommand::SetBrightness { id, brightness } => {
+                execute_set_brightness(&id, brightness).await;
+            }
             PowerCommand::EnterSleep { reason, ack } => {
                 let targets = lock_state().on_enter_sleep(reason);
                 if !targets.is_empty() {
@@ -601,8 +706,75 @@ async fn sleep_device_target(target: SleepDeviceTarget) {
     }
 }
 
+async fn execute_device_connected(
+    id: &str,
+    generation: u64,
+    initial_brightness: u8,
+) -> Result<bool, MirajazzError> {
+    let (device, action) = {
+        let devices = DEVICES.read().await;
+        let Some((current_gen, device)) = devices.get(id) else {
+            return Ok(false);
+        };
+        if *current_gen != generation {
+            return Ok(false);
+        }
+        let action =
+            lock_state().on_device_connected(id, generation, initial_brightness, Instant::now());
+        (device.clone(), action)
+    };
+
+    match action {
+        ConnectInitAction::Stale => Ok(false),
+        ConnectInitAction::Awake { brightness } => {
+            device.set_brightness(brightness).await?;
+            device.clear_all_button_images().await?;
+            device.flush().await?;
+            Ok(true)
+        }
+        ConnectInitAction::Asleep { saved_brightness } => {
+            log::info!(
+                "Device {} (gen={}) connected while sleeping; keeping panel dark (saved_brightness={})",
+                id,
+                generation,
+                saved_brightness
+            );
+            device.set_brightness(0).await?;
+            device.clear_all_button_images().await?;
+            device.flush().await?;
+            device.sleep().await?;
+            Ok(true)
+        }
+    }
+}
+
+async fn execute_set_brightness(id: &str, brightness: u8) {
+    let entry = DEVICES.read().await.get(id).cloned();
+    let Some((generation, device)) = entry else {
+        return;
+    };
+    let action = lock_state().on_set_brightness(id, generation, brightness);
+    if let BrightnessUpdateAction::ApplyNow(clamped) = action
+        && let Err(err) = device.set_brightness(clamped).await
+    {
+        handle_error(id, generation, err).await;
+    }
+}
+
+struct WakeInProgressGuard;
+
+impl Drop for WakeInProgressGuard {
+    fn drop(&mut self) {
+        lock_state().finish_wake_batch();
+    }
+}
+
 async fn execute_wake_batch(wake_generation: u64) {
     let targets = lock_state().take_wake_batch_if_current(wake_generation, Instant::now());
+    if targets.is_empty() {
+        return;
+    }
+    let _wake_guard = WakeInProgressGuard;
     for target in targets {
         let entry = DEVICES.read().await.get(&target.id).cloned();
         let Some((current_gen, device)) = entry else {
@@ -647,31 +819,37 @@ mod win32 {
 
     use tokio::sync::mpsc;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
             RemoteDesktop::{
                 NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
                 WTSUnRegisterSessionNotification,
             },
+            Threading::GetCurrentThreadId,
         },
         UI::WindowsAndMessaging::{
             CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
             GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC,
-            PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-            SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY,
-            WM_ENDSESSION, WM_NCCREATE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-            WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-            WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+            PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+            PostThreadMessageW, RegisterClassExW, SetWindowLongPtrW, TranslateMessage,
+            UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
+            WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_LOCK,
+            WTS_SESSION_UNLOCK,
         },
     };
 
-    use super::{PowerCommand, SHUTDOWN_ACK_WAIT, SUSPEND_ACK_WAIT, SleepReason, WakeSource};
+    use super::{
+        PowerCommand, SHUTDOWN_ACK_WAIT, SUSPEND_ACK_WAIT, SleepReason, WINDOW_STOP_TIMEOUT,
+        WakeSource,
+    };
 
     const WM_APP_STOP: u32 = WM_APP + 1;
 
     pub struct WindowThreadHandle {
-        hwnd: isize,
+        pub(super) hwnd: isize,
+        thread_id: u32,
         join_handle: std::thread::JoinHandle<()>,
     }
 
@@ -684,7 +862,7 @@ mod win32 {
         tx: mpsc::UnboundedSender<PowerCommand>,
         sleep_on_lock: bool,
     ) -> Option<WindowThreadHandle> {
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<isize>(1);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<(isize, u32)>(1);
 
         let join_handle = match std::thread::Builder::new()
             .name("power-monitor".to_string())
@@ -698,7 +876,11 @@ mod win32 {
         };
 
         match ready_rx.recv() {
-            Ok(hwnd) if hwnd != 0 => Some(WindowThreadHandle { hwnd, join_handle }),
+            Ok((hwnd, thread_id)) if hwnd != 0 => Some(WindowThreadHandle {
+                hwnd,
+                thread_id,
+                join_handle,
+            }),
             _ => {
                 let _ = join_handle.join();
                 None
@@ -708,15 +890,38 @@ mod win32 {
 
     pub async fn stop_window_thread(handle: WindowThreadHandle) {
         let hwnd = handle.hwnd as HWND;
-        // SAFETY: hwnd is a valid top-level window handle created on the power-monitor thread
-        // until WM_APP_STOP destroys it and exits the thread loop.
+        let thread_id = handle.thread_id;
+        // SAFETY: hwnd was created on the power-monitor thread; if PostMessageW fails
+        // (e.g. window already closed), we fall back to PostThreadMessageW(WM_QUIT) and
+        // bound the join wait so plugin shutdown can never hang indefinitely.
         unsafe {
-            let _ = PostMessageW(hwnd, WM_APP_STOP, 0, 0);
+            if hwnd.is_null() || PostMessageW(hwnd, WM_APP_STOP, 0, 0) == 0 {
+                let err = if hwnd.is_null() { 0 } else { GetLastError() };
+                log::warn!(
+                    "PostMessageW(WM_APP_STOP) failed (hwnd_null={}, err={}); falling back to WM_QUIT",
+                    hwnd.is_null(),
+                    err
+                );
+                if thread_id != 0 && PostThreadMessageW(thread_id, WM_QUIT, 0, 0) == 0 {
+                    log::warn!(
+                        "PostThreadMessageW(WM_QUIT) also failed (err={})",
+                        GetLastError()
+                    );
+                }
+            }
         }
-        let _ = tokio::task::spawn_blocking(move || {
+        let join_task = tokio::task::spawn_blocking(move || {
             let _ = handle.join_handle.join();
-        })
-        .await;
+        });
+        if tokio::time::timeout(WINDOW_STOP_TIMEOUT, join_task)
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "Timed out after {:?} waiting for Windows power monitor thread to exit",
+                WINDOW_STOP_TIMEOUT
+            );
+        }
     }
 
     fn utf16_z(s: &str) -> Vec<u16> {
@@ -726,14 +931,14 @@ mod win32 {
     fn run_window_loop(
         tx: mpsc::UnboundedSender<PowerCommand>,
         sleep_on_lock: bool,
-        ready_tx: std_mpsc::SyncSender<isize>,
+        ready_tx: std_mpsc::SyncSender<(isize, u32)>,
     ) {
-        let class_name = utf16_z("OpenDeckStreamDock293PowerMonitor");
-        let window_name = utf16_z("StreamDock293PowerMonitor");
-
         // SAFETY: All Win32 pointers live for the duration of this thread or are transferred
         // cleanly to GWLP_USERDATA and freed on WM_DESTROY.
         unsafe {
+            let thread_id = GetCurrentThreadId();
+            let class_name = utf16_z(&format!("OpenDeckStreamDock293PowerMonitor_{}", thread_id));
+            let window_name = utf16_z("StreamDock293PowerMonitor");
             let hinstance = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -774,7 +979,7 @@ mod win32 {
                 log::error!("CreateWindowExW failed for Windows power monitor");
                 drop(Box::from_raw(ctx_ptr));
                 let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
-                let _ = ready_tx.send(0);
+                let _ = ready_tx.send((0, thread_id));
                 return;
             }
 
@@ -793,7 +998,7 @@ mod win32 {
                 log::info!("Lock-screen sleep disabled by STREAMDOCK293_SLEEP_ON_LOCK");
             }
 
-            let _ = ready_tx.send(hwnd as isize);
+            let _ = ready_tx.send((hwnd as isize, thread_id));
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -801,6 +1006,9 @@ mod win32 {
                 DispatchMessageW(&msg);
             }
 
+            // If exited via WM_QUIT fallback before WM_DESTROY ran, destroy window now so
+            // GWLP_USERDATA and WTS registration are still released cleanly.
+            let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
         }
     }
@@ -1234,11 +1442,92 @@ mod tests {
         assert!(!sm.is_sleeping());
     }
 
+    #[test]
+    fn device_connected_while_locked_starts_asleep_and_wakes_on_unlock() {
+        let t0 = Instant::now();
+        let mut sm = PowerStateMachine::new(true);
+
+        // Lock happens before device hotplugs
+        assert!(sm.on_enter_sleep(SleepReason::Lock).is_empty());
+        assert!(sm.is_sleeping());
+
+        assert_eq!(
+            sm.on_device_connected("dev1", 1, DEFAULT_BRIGHTNESS, t0 + Duration::from_secs(2)),
+            ConnectInitAction::Asleep {
+                saved_brightness: DEFAULT_BRIGHTNESS,
+            }
+        );
+        assert!(sm.is_sleeping());
+        assert!(sm.is_keepalive_suppressed());
+
+        // Unlock must wake the hotplugged device and restore brightness
+        let d = sm.on_wake_signal(WakeSource::SessionUnlock, t0 + Duration::from_secs(5));
+        let WakeDecision::Schedule {
+            delay,
+            wake_generation,
+        } = d
+        else {
+            panic!("expected Schedule, got {:?}", d);
+        };
+        assert_eq!(delay, Duration::ZERO);
+
+        let batch = sm.take_wake_batch_if_current(wake_generation, t0 + Duration::from_secs(5));
+        assert_eq!(
+            batch,
+            vec![WakeDeviceTarget {
+                id: "dev1".to_string(),
+                generation: 1,
+                target_brightness: DEFAULT_BRIGHTNESS,
+            }]
+        );
+        // Keepalive remains suppressed while wake batch is actively executing
+        assert!(sm.is_keepalive_suppressed());
+        sm.finish_wake_batch();
+        assert!(!sm.is_keepalive_suppressed());
+    }
+
+    #[test]
+    fn keepalive_suppressed_while_wake_pending_and_executing() {
+        let t0 = Instant::now();
+        let mut sm = PowerStateMachine::new(true);
+        assert_eq!(
+            sm.on_device_connected("dev1", 1, 60, t0),
+            ConnectInitAction::Awake { brightness: 60 }
+        );
+        assert!(!sm.is_keepalive_suppressed());
+
+        let WakeDecision::Schedule {
+            wake_generation, ..
+        } = sm.on_wake_signal(WakeSource::HeartbeatGap, t0 + Duration::from_secs(30))
+        else {
+            panic!("expected Schedule");
+        };
+        assert!(sm.is_keepalive_suppressed());
+
+        let batch = sm.take_wake_batch_if_current(wake_generation, t0 + Duration::from_secs(31));
+        assert_eq!(batch.len(), 1);
+        assert!(sm.is_keepalive_suppressed());
+
+        sm.finish_wake_batch();
+        assert!(!sm.is_keepalive_suppressed());
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn windows_hidden_window_starts_and_stops_cleanly() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let handle = win32::spawn_window_thread(tx, true).expect("window thread should start");
+        win32::stop_window_thread(handle).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_stop_window_thread_recovers_when_postmessage_fails() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut handle = win32::spawn_window_thread(tx, true).expect("window thread should start");
+        // Use an invalid non-null HWND so PostMessageW fails with ERROR_INVALID_WINDOW_HANDLE
+        // and exercises the WM_QUIT thread-message fallback.
+        handle.hwnd = 1;
         win32::stop_window_thread(handle).await;
     }
 }

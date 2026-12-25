@@ -48,12 +48,12 @@ static GLOBAL_EVENT_HANDLER: GlobalEventHandlerImpl = GlobalEventHandlerImpl {};
 #[async_trait]
 impl GlobalEventHandler for GlobalEventHandlerImpl {
     async fn plugin_ready(&self) -> OpenActionResult<()> {
+        let power_token = CancellationToken::new();
+        power::start_power_monitor(power_token.clone()).await;
+
         let tracker = TRACKER.lock().await.clone();
         let token = CancellationToken::new();
         tracker.spawn(watcher_task(token.clone()));
-
-        let power_token = CancellationToken::new();
-        power::start_power_monitor(power_token.clone()).await;
 
         let mut tokens = TOKENS.write().await;
         tokens.insert("_watcher_task".to_string(), (0, token));
@@ -87,15 +87,7 @@ impl GlobalEventHandler for GlobalEventHandlerImpl {
         &self,
         event: SetBrightnessEvent,
     ) -> OpenActionResult<()> {
-        let id = event.device.clone();
-        let entry = DEVICES.read().await.get(&id).cloned();
-        if let Some((generation, device)) = entry
-            && let power::BrightnessUpdateAction::ApplyNow(brightness) =
-                power::on_set_brightness(&id, generation, event.brightness)
-            && let Err(err) = device.set_brightness(brightness).await
-        {
-            handle_error(&id, generation, err).await;
-        }
+        power::request_set_brightness(&event.device, event.brightness);
         Ok(())
     }
 
