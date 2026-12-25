@@ -14,6 +14,9 @@ use crate::{DEVICES, TRACKER, device::handle_error};
 pub const DEFAULT_BRIGHTNESS: u8 = 35;
 
 const HID_SLEEP_TIMEOUT: Duration = Duration::from_millis(250);
+const HID_CONNECT_INIT_TIMEOUT: Duration = Duration::from_secs(3);
+const HID_BRIGHTNESS_TIMEOUT: Duration = Duration::from_secs(1);
+const HID_WAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "windows")]
 const SUSPEND_ACK_WAIT: Duration = Duration::from_millis(600);
 #[cfg(target_os = "windows")]
@@ -413,6 +416,31 @@ pub fn sleep_on_lock_enabled() -> bool {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedOutcome<T> {
+    Completed(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run_bounded_io<F, T>(
+    timeout: Duration,
+    token: &CancellationToken,
+    fut: F,
+) -> BoundedOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => BoundedOutcome::Cancelled,
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(val) => BoundedOutcome::Completed(val),
+            Err(_) => BoundedOutcome::TimedOut,
+        }
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum PowerCommand {
@@ -420,6 +448,7 @@ enum PowerCommand {
         id: String,
         generation: u64,
         initial_brightness: u8,
+        device_token: CancellationToken,
         reply: tokio::sync::oneshot::Sender<Result<bool, MirajazzError>>,
     },
     SetBrightness {
@@ -468,34 +497,45 @@ pub async fn init_connected_device(
     initial_brightness: u8,
     token: &CancellationToken,
 ) -> Result<bool, MirajazzError> {
+    if token.is_cancelled() {
+        return Ok(false);
+    }
+
     let tx = POWER_TX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
 
-    if let Some(tx) = tx {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if tx
-            .send(PowerCommand::DeviceConnected {
-                id: id.to_owned(),
-                generation,
-                initial_brightness,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Ok(false);
-        }
+    let Some(tx) = tx else {
+        log::debug!(
+            "Skipping init for {} (gen={}) because power monitor is not running",
+            id,
+            generation
+        );
+        return Ok(false);
+    };
 
-        tokio::select! {
-            _ = token.cancelled() => Ok(false),
-            res = reply_rx => match res {
-                Ok(result) => result,
-                Err(_) => Ok(false),
-            },
-        }
-    } else {
-        execute_device_connected(id, generation, initial_brightness).await
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(PowerCommand::DeviceConnected {
+            id: id.to_owned(),
+            generation,
+            initial_brightness,
+            device_token: token.clone(),
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return Ok(false);
+    }
+
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Ok(false),
+        res = reply_rx => match res {
+            Ok(result) => result,
+            Err(_) => Ok(false),
+        },
     }
 }
 
@@ -569,13 +609,21 @@ async fn power_worker_task(
                 id,
                 generation,
                 initial_brightness,
+                device_token,
                 reply,
             } => {
-                let result = execute_device_connected(&id, generation, initial_brightness).await;
+                let result = execute_device_connected(
+                    &id,
+                    generation,
+                    initial_brightness,
+                    &token,
+                    &device_token,
+                )
+                .await;
                 let _ = reply.send(result);
             }
             PowerCommand::SetBrightness { id, brightness } => {
-                execute_set_brightness(&id, brightness).await;
+                execute_set_brightness(&id, brightness, &token).await;
             }
             PowerCommand::EnterSleep { reason, ack } => {
                 let targets = lock_state().on_enter_sleep(reason);
@@ -587,7 +635,10 @@ async fn power_worker_task(
                     );
                 }
                 for target in targets {
-                    sleep_device_target(target).await;
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    sleep_device_target(target, &token).await;
                 }
                 if let Some(ack) = ack {
                     let _ = ack.try_send(());
@@ -616,7 +667,7 @@ async fn power_worker_task(
                 }
             }
             PowerCommand::ExecuteWake { wake_generation } => {
-                execute_wake_batch(wake_generation).await;
+                execute_wake_batch(wake_generation, &token).await;
             }
         }
     }
@@ -648,7 +699,7 @@ async fn handle_wake_decision(
     } = decision
     {
         if delay.is_zero() {
-            execute_wake_batch(wake_generation).await;
+            execute_wake_batch(wake_generation, token).await;
         } else {
             let tx = tx.clone();
             let token = token.clone();
@@ -664,7 +715,7 @@ async fn handle_wake_decision(
     }
 }
 
-async fn sleep_device_target(target: SleepDeviceTarget) {
+async fn sleep_device_target(target: SleepDeviceTarget, token: &CancellationToken) {
     let entry = DEVICES.read().await.get(&target.id).cloned();
     let Some((current_gen, device)) = entry else {
         return;
@@ -673,14 +724,13 @@ async fn sleep_device_target(target: SleepDeviceTarget) {
         return;
     }
 
-    let result = tokio::time::timeout(HID_SLEEP_TIMEOUT, async {
+    match run_bounded_io(HID_SLEEP_TIMEOUT, token, async {
         device.set_brightness(0).await?;
         device.sleep().await
     })
-    .await;
-
-    match result {
-        Ok(Ok(())) => {
+    .await
+    {
+        BoundedOutcome::Completed(Ok(())) => {
             log::info!(
                 "Put device {} (gen={}, saved_brightness={}) to sleep",
                 target.id,
@@ -688,7 +738,7 @@ async fn sleep_device_target(target: SleepDeviceTarget) {
                 target.saved_brightness
             );
         }
-        Ok(Err(err)) => {
+        BoundedOutcome::Completed(Err(err)) => {
             log::warn!(
                 "Failed to sleep device {} (gen={}): {}",
                 target.id,
@@ -696,9 +746,16 @@ async fn sleep_device_target(target: SleepDeviceTarget) {
                 err
             );
         }
-        Err(_) => {
+        BoundedOutcome::TimedOut => {
             log::warn!(
                 "Timed out putting device {} (gen={}) to sleep",
+                target.id,
+                target.generation
+            );
+        }
+        BoundedOutcome::Cancelled => {
+            log::debug!(
+                "Cancelled sleep for device {} (gen={}) during shutdown",
                 target.id,
                 target.generation
             );
@@ -710,7 +767,13 @@ async fn execute_device_connected(
     id: &str,
     generation: u64,
     initial_brightness: u8,
+    worker_token: &CancellationToken,
+    device_token: &CancellationToken,
 ) -> Result<bool, MirajazzError> {
+    if worker_token.is_cancelled() || device_token.is_cancelled() {
+        return Ok(false);
+    }
+
     let (device, action) = {
         let devices = DEVICES.read().await;
         let Some((current_gen, device)) = devices.get(id) else {
@@ -724,13 +787,21 @@ async fn execute_device_connected(
         (device.clone(), action)
     };
 
-    match action {
-        ConnectInitAction::Stale => Ok(false),
+    let outcome = match action {
+        ConnectInitAction::Stale => return Ok(false),
         ConnectInitAction::Awake { brightness } => {
-            device.set_brightness(brightness).await?;
-            device.clear_all_button_images().await?;
-            device.flush().await?;
-            Ok(true)
+            run_bounded_io(HID_CONNECT_INIT_TIMEOUT, worker_token, async {
+                tokio::select! {
+                    biased;
+                    _ = device_token.cancelled() => None,
+                    res = async {
+                        device.set_brightness(brightness).await?;
+                        device.clear_all_button_images().await?;
+                        device.flush().await
+                    } => Some(res),
+                }
+            })
+            .await
         }
         ConnectInitAction::Asleep { saved_brightness } => {
             log::info!(
@@ -739,25 +810,69 @@ async fn execute_device_connected(
                 generation,
                 saved_brightness
             );
-            device.set_brightness(0).await?;
-            device.clear_all_button_images().await?;
-            device.flush().await?;
-            device.sleep().await?;
-            Ok(true)
+            run_bounded_io(HID_CONNECT_INIT_TIMEOUT, worker_token, async {
+                tokio::select! {
+                    biased;
+                    _ = device_token.cancelled() => None,
+                    res = async {
+                        device.set_brightness(0).await?;
+                        device.clear_all_button_images().await?;
+                        device.flush().await?;
+                        device.sleep().await
+                    } => Some(res),
+                }
+            })
+            .await
+        }
+    };
+
+    match outcome {
+        BoundedOutcome::Completed(Some(Ok(()))) => Ok(true),
+        BoundedOutcome::Completed(Some(Err(err))) => Err(err),
+        BoundedOutcome::Completed(None) | BoundedOutcome::Cancelled => Ok(false),
+        BoundedOutcome::TimedOut => {
+            log::warn!(
+                "Timed out initializing device {} (gen={}) after {:?}",
+                id,
+                generation,
+                HID_CONNECT_INIT_TIMEOUT
+            );
+            Ok(false)
         }
     }
 }
 
-async fn execute_set_brightness(id: &str, brightness: u8) {
+async fn execute_set_brightness(id: &str, brightness: u8, token: &CancellationToken) {
+    if token.is_cancelled() {
+        return;
+    }
+
     let entry = DEVICES.read().await.get(id).cloned();
     let Some((generation, device)) = entry else {
         return;
     };
     let action = lock_state().on_set_brightness(id, generation, brightness);
-    if let BrightnessUpdateAction::ApplyNow(clamped) = action
-        && let Err(err) = device.set_brightness(clamped).await
-    {
-        handle_error(id, generation, err).await;
+    if let BrightnessUpdateAction::ApplyNow(clamped) = action {
+        match run_bounded_io(
+            HID_BRIGHTNESS_TIMEOUT,
+            token,
+            device.set_brightness(clamped),
+        )
+        .await
+        {
+            BoundedOutcome::Completed(Ok(())) | BoundedOutcome::Cancelled => {}
+            BoundedOutcome::Completed(Err(err)) => {
+                handle_error(id, generation, err).await;
+            }
+            BoundedOutcome::TimedOut => {
+                log::warn!(
+                    "Timed out setting brightness {} for device {} (gen={})",
+                    clamped,
+                    id,
+                    generation
+                );
+            }
+        }
     }
 }
 
@@ -769,13 +884,16 @@ impl Drop for WakeInProgressGuard {
     }
 }
 
-async fn execute_wake_batch(wake_generation: u64) {
+async fn execute_wake_batch(wake_generation: u64, token: &CancellationToken) {
     let targets = lock_state().take_wake_batch_if_current(wake_generation, Instant::now());
     if targets.is_empty() {
         return;
     }
     let _wake_guard = WakeInProgressGuard;
     for target in targets {
+        if token.is_cancelled() {
+            break;
+        }
         let entry = DEVICES.read().await.get(&target.id).cloned();
         let Some((current_gen, device)) = entry else {
             continue;
@@ -791,12 +909,47 @@ async fn execute_wake_batch(wake_generation: u64) {
             target.target_brightness
         );
 
-        if let Err(err) = wake_and_reset_device(&device, target.target_brightness).await {
-            handle_error(&target.id, target.generation, err).await;
-            continue;
+        match run_bounded_io(
+            HID_WAKE_TIMEOUT,
+            token,
+            wake_and_reset_device(&device, target.target_brightness),
+        )
+        .await
+        {
+            BoundedOutcome::Completed(Ok(())) => {}
+            BoundedOutcome::Completed(Err(err)) => {
+                handle_error(&target.id, target.generation, err).await;
+                continue;
+            }
+            BoundedOutcome::TimedOut => {
+                log::warn!(
+                    "Timed out waking device {} (gen={}) after {:?}",
+                    target.id,
+                    target.generation,
+                    HID_WAKE_TIMEOUT
+                );
+                continue;
+            }
+            BoundedOutcome::Cancelled => break,
         }
 
-        let _ = device_plugin::rerender_images(target.id).await;
+        match run_bounded_io(
+            HID_WAKE_TIMEOUT,
+            token,
+            device_plugin::rerender_images(target.id.clone()),
+        )
+        .await
+        {
+            BoundedOutcome::Completed(_) => {}
+            BoundedOutcome::TimedOut => {
+                log::warn!(
+                    "Timed out rerendering images for {} (gen={}) after wake",
+                    target.id,
+                    target.generation
+                );
+            }
+            BoundedOutcome::Cancelled => break,
+        }
     }
 }
 
@@ -817,7 +970,7 @@ async fn wake_and_reset_device(
 mod win32 {
     use std::sync::mpsc as std_mpsc;
 
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use windows_sys::Win32::{
         Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
         System::{
@@ -847,10 +1000,38 @@ mod win32 {
 
     const WM_APP_STOP: u32 = WM_APP + 1;
 
+    struct DoneSignalOnDrop(Option<oneshot::Sender<()>>);
+
+    impl Drop for DoneSignalOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     pub struct WindowThreadHandle {
         pub(super) hwnd: isize,
-        thread_id: u32,
-        join_handle: std::thread::JoinHandle<()>,
+        pub(super) thread_id: u32,
+        done_rx: oneshot::Receiver<()>,
+        join_handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(test)]
+    impl WindowThreadHandle {
+        pub(super) fn from_test_parts(
+            hwnd: isize,
+            thread_id: u32,
+            done_rx: oneshot::Receiver<()>,
+            join_handle: std::thread::JoinHandle<()>,
+        ) -> Self {
+            Self {
+                hwnd,
+                thread_id,
+                done_rx,
+                join_handle: Some(join_handle),
+            }
+        }
     }
 
     struct Win32Context {
@@ -863,10 +1044,11 @@ mod win32 {
         sleep_on_lock: bool,
     ) -> Option<WindowThreadHandle> {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<(isize, u32)>(1);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
 
         let join_handle = match std::thread::Builder::new()
             .name("power-monitor".to_string())
-            .spawn(move || run_window_loop(tx, sleep_on_lock, ready_tx))
+            .spawn(move || run_window_loop(tx, sleep_on_lock, ready_tx, done_tx))
         {
             Ok(handle) => handle,
             Err(err) => {
@@ -879,7 +1061,8 @@ mod win32 {
             Ok((hwnd, thread_id)) if hwnd != 0 => Some(WindowThreadHandle {
                 hwnd,
                 thread_id,
-                join_handle,
+                done_rx,
+                join_handle: Some(join_handle),
             }),
             _ => {
                 let _ = join_handle.join();
@@ -889,11 +1072,17 @@ mod win32 {
     }
 
     pub async fn stop_window_thread(handle: WindowThreadHandle) {
+        let _ = stop_window_thread_with_timeout(handle, WINDOW_STOP_TIMEOUT).await;
+    }
+
+    pub(super) async fn stop_window_thread_with_timeout(
+        mut handle: WindowThreadHandle,
+        timeout: std::time::Duration,
+    ) -> bool {
         let hwnd = handle.hwnd as HWND;
         let thread_id = handle.thread_id;
         // SAFETY: hwnd was created on the power-monitor thread; if PostMessageW fails
-        // (e.g. window already closed), we fall back to PostThreadMessageW(WM_QUIT) and
-        // bound the join wait so plugin shutdown can never hang indefinitely.
+        // (e.g. window already closed), fall back to PostThreadMessageW(WM_QUIT).
         unsafe {
             if hwnd.is_null() || PostMessageW(hwnd, WM_APP_STOP, 0, 0) == 0 {
                 let err = if hwnd.is_null() { 0 } else { GetLastError() };
@@ -910,17 +1099,25 @@ mod win32 {
                 }
             }
         }
-        let join_task = tokio::task::spawn_blocking(move || {
-            let _ = handle.join_handle.join();
-        });
-        if tokio::time::timeout(WINDOW_STOP_TIMEOUT, join_task)
-            .await
-            .is_err()
-        {
-            log::warn!(
-                "Timed out after {:?} waiting for Windows power monitor thread to exit",
-                WINDOW_STOP_TIMEOUT
-            );
+
+        // Wait on the oneshot completion signal instead of blocking a Tokio blocking-pool thread
+        // in JoinHandle::join(). If the OS thread fails to exit in time, detach it by dropping
+        // the JoinHandle so runtime shutdown can never hang waiting on blocking tasks.
+        match tokio::time::timeout(timeout, &mut handle.done_rx).await {
+            Ok(_) => {
+                if let Some(join_handle) = handle.join_handle.take() {
+                    let _ = join_handle.join();
+                }
+                true
+            }
+            Err(_) => {
+                log::warn!(
+                    "Timed out after {:?} waiting for Windows power monitor thread to exit; detaching thread",
+                    timeout
+                );
+                drop(handle.join_handle.take());
+                false
+            }
         }
     }
 
@@ -932,7 +1129,9 @@ mod win32 {
         tx: mpsc::UnboundedSender<PowerCommand>,
         sleep_on_lock: bool,
         ready_tx: std_mpsc::SyncSender<(isize, u32)>,
+        done_tx: oneshot::Sender<()>,
     ) {
+        let _done_signal = DoneSignalOnDrop(Some(done_tx));
         // SAFETY: All Win32 pointers live for the duration of this thread or are transferred
         // cleanly to GWLP_USERDATA and freed on WM_DESTROY.
         unsafe {
@@ -1512,6 +1711,47 @@ mod tests {
         assert!(!sm.is_keepalive_suppressed());
     }
 
+    #[tokio::test]
+    async fn bounded_io_cancels_hung_future_so_tracker_exits_promptly() {
+        let tracker = tokio_util::task::TaskTracker::new();
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+
+        tracker.spawn(async move {
+            let outcome = run_bounded_io(
+                Duration::from_secs(60),
+                &task_token,
+                std::future::pending::<()>(),
+            )
+            .await;
+            assert_eq!(outcome, BoundedOutcome::Cancelled);
+        });
+        tracker.close();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        token.cancel();
+
+        tokio::time::timeout(Duration::from_millis(500), tracker.wait())
+            .await
+            .expect("tracker.wait() must return promptly after cancellation");
+    }
+
+    #[tokio::test]
+    async fn bounded_io_times_out_hung_device_without_blocking_next_device() {
+        let token = CancellationToken::new();
+
+        let first = run_bounded_io(
+            Duration::from_millis(30),
+            &token,
+            std::future::pending::<u8>(),
+        )
+        .await;
+        assert_eq!(first, BoundedOutcome::TimedOut);
+
+        let second = run_bounded_io(Duration::from_millis(200), &token, async { 42u8 }).await;
+        assert_eq!(second, BoundedOutcome::Completed(42));
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn windows_hidden_window_starts_and_stops_cleanly() {
@@ -1529,5 +1769,43 @@ mod tests {
         // and exercises the WM_QUIT thread-message fallback.
         handle.hwnd = 1;
         win32::stop_window_thread(handle).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_stop_window_thread_timeout_detaches_without_blocking_runtime_drop() {
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let stuck_thread = std::thread::spawn(move || {
+            // Simulate a wedged thread that ignores messages until process exit.
+            let _ = release_rx.recv();
+            let _ = done_tx.send(());
+        });
+
+        let handle = win32::WindowThreadHandle::from_test_parts(0, 0, done_rx, stuck_thread);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("build runtime");
+
+        let started = Instant::now();
+        let joined_cleanly = rt.block_on(win32::stop_window_thread_with_timeout(
+            handle,
+            Duration::from_millis(50),
+        ));
+        assert!(!joined_cleanly);
+
+        // Dropping the Tokio runtime must return immediately even while the detached OS thread
+        // is still parked (proving no Tokio blocking-pool thread is wedged on join()).
+        drop(rt);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "runtime drop must not hang when window thread fails to exit"
+        );
+
+        let _ = release_tx.send(());
     }
 }
